@@ -4,6 +4,8 @@
 //! shows what the payload actually has: identifiers, tokens, timing and a
 //! latency bar. Nothing here invents content the proxy never sent.
 
+use std::time::Duration;
+
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
@@ -21,6 +23,8 @@ use crate::ui::virtual_rows::RowsList;
 use crate::ui::widgets;
 use crate::ui::widgets::span_detail::{latency_color, span_detail, status_badge, status_label};
 
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+
 struct RowsCache {
     snapshot: usize,
     filter: Filter,
@@ -32,6 +36,7 @@ struct RowsCache {
 pub struct TracesPage {
     store: Entity<DashboardStore>,
     search: Entity<InputState>,
+    search_debounce: Option<Task<()>>,
     filter: Filter,
     sort: SortColumn,
     descending: bool,
@@ -55,11 +60,23 @@ impl TracesPage {
         cx.subscribe_in(
             &search,
             window,
-            |this, _, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    let query = this.search.read(cx).value().to_string();
+                    if query.is_empty() || query == this.filter.query {
+                        this.set_query(query, cx);
+                    } else {
+                        this.search_debounce = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+                            let _ = this.update(cx, |this, cx| this.set_query(query, cx));
+                        }));
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
                     let query = this.search.read(cx).value().to_string();
                     this.set_query(query, cx);
                 }
+                InputEvent::Focus | InputEvent::Blur => {}
             },
         )
         .detach();
@@ -67,6 +84,7 @@ impl TracesPage {
         Self {
             store,
             search,
+            search_debounce: None,
             filter: Filter::default(),
             sort: SortColumn::Time,
             descending: true,
@@ -78,6 +96,10 @@ impl TracesPage {
     }
 
     pub fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_debounce = None;
+        if self.filter.query == query {
+            return;
+        }
         self.filter.query = query;
         cx.notify();
     }
@@ -524,8 +546,13 @@ fn theme_band(cx: &App) -> Hsla {
 mod tests {
     // Explicit imports: this module globs `gpui_kit::*`, so `use super::*`
     // would shadow the builtin `#[test]` attribute.
+    use super::{SEARCH_DEBOUNCE, TracesPage};
+    use crate::domain::dashboard::TelemetrySnapshot;
     use crate::domain::traces::{Filter, SortColumn, apply};
-    use crate::domain::usage::SpanStatus;
+    use crate::domain::usage::{SpanRecord, SpanStatus};
+    use crate::ui::store::DashboardStore;
+    use gpui_kit::base::input::InputEvent;
+    use gpui_kit::{AppContext as _, TestAppContext};
 
     #[test]
     fn the_filter_type_is_the_one_the_page_uses() {
@@ -535,5 +562,78 @@ mod tests {
         };
         assert!(filter.is_narrowed());
         assert_eq!(apply(&[], &filter, SortColumn::Time, true).len(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn typing_debounces_while_clearing_and_enter_flush_immediately(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (page, cx) = cx.add_window_view(|window, cx| {
+            let store = cx.new(|_| {
+                DashboardStore::seeded(TelemetrySnapshot {
+                    spans: vec![SpanRecord {
+                        span_id: "s1".to_owned(),
+                        trace_id: "t1".to_owned(),
+                        model: "claude-opus-4".to_owned(),
+                        provider: "anthropic".to_owned(),
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        total_tokens: 15,
+                        cost_usd: 0.01,
+                        duration_ms: 100.0,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
+                        status: SpanStatus::Ok,
+                        timestamp: jiff::Timestamp::now(),
+                        name: "chat".to_owned(),
+                        input_content: None,
+                        output_content: None,
+                    }],
+                    ..TelemetrySnapshot::default()
+                })
+            });
+            TracesPage::new(store, window, cx)
+        });
+
+        let search = cx.update(|_, cx| page.read(cx).search.clone());
+
+        cx.update(|window, cx| {
+            search.update(cx, |state, cx| state.replace_all("gem", window, cx));
+        });
+        assert_eq!(cx.update(|_, cx| page.read(cx).filter().query.clone()), "");
+        assert!(cx.update(|_, cx| page.read(cx).search_debounce.is_some()));
+
+        cx.background_executor.advance_clock(SEARCH_DEBOUNCE);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| page.read(cx).filter().query.clone()),
+            "gem"
+        );
+        assert!(cx.update(|_, cx| page.read(cx).search_debounce.is_none()));
+
+        // Clearing the search input applies immediately without waiting.
+        cx.update(|window, cx| {
+            search.update(cx, |state, cx| state.replace_all("", window, cx));
+        });
+        assert_eq!(cx.update(|_, cx| page.read(cx).filter().query.clone()), "");
+        assert!(cx.update(|_, cx| page.read(cx).search_debounce.is_none()));
+
+        // Pressing Enter flushes a pending debounced query immediately.
+        cx.update(|window, cx| {
+            search.update(cx, |state, cx| state.replace_all("opus", window, cx));
+        });
+        assert_eq!(cx.update(|_, cx| page.read(cx).filter().query.clone()), "");
+        cx.update(|_, cx| {
+            search.update(cx, |_, cx| {
+                cx.emit(InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                });
+            });
+        });
+        assert_eq!(
+            cx.update(|_, cx| page.read(cx).filter().query.clone()),
+            "opus"
+        );
+        assert!(cx.update(|_, cx| page.read(cx).search_debounce.is_none()));
     }
 }

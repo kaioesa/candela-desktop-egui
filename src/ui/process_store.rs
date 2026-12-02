@@ -14,6 +14,18 @@ use crate::services::paths::Paths;
 use crate::services::process::{self, Spawned};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const HIDDEN_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+pub(crate) fn probe_interval(visible: bool, any_starting: bool) -> Duration {
+    if any_starting {
+        POLL_INTERVAL
+    } else if visible {
+        STEADY_POLL_INTERVAL
+    } else {
+        HIDDEN_POLL_INTERVAL
+    }
+}
 
 struct Row {
     process: ManagedProcess,
@@ -29,6 +41,8 @@ pub struct ProcessStore {
     config_path: Option<std::path::PathBuf>,
     expanded_log: Option<RuntimeKind>,
     polling: bool,
+    visible: bool,
+    last_probe: Option<std::time::Instant>,
 }
 
 impl ProcessStore {
@@ -48,6 +62,8 @@ impl ProcessStore {
             config_path: None,
             expanded_log: None,
             polling: false,
+            visible: true,
+            last_probe: None,
         }
     }
 
@@ -118,6 +134,8 @@ impl ProcessStore {
             config_path: None,
             expanded_log: None,
             polling: false,
+            visible: true,
+            last_probe: None,
         }
     }
 
@@ -225,6 +243,23 @@ impl ProcessStore {
         .detach();
     }
 
+    fn update_visibility(&mut self, visible: bool) -> bool {
+        if self.visible == visible {
+            return false;
+        }
+        self.visible = visible;
+        if visible {
+            self.last_probe = None;
+        }
+        visible
+    }
+
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.update_visibility(visible) {
+            self.tick(cx);
+        }
+    }
+
     pub fn tick(&mut self, cx: &mut Context<Self>) {
         if self.polling {
             return;
@@ -252,6 +287,7 @@ impl ProcessStore {
             }
         }
 
+        let changed = !exited.is_empty();
         for kind in exited {
             if let Some(row) = self.rows.iter_mut().find(|row| row.process.kind == kind) {
                 row.spawned = None;
@@ -263,11 +299,25 @@ impl ProcessStore {
             }
         }
 
-        if probes.is_empty() {
+        let any_starting = self
+            .rows
+            .iter()
+            .any(|row| row.process.state == ProcessState::Starting);
+        let interval = probe_interval(self.visible, any_starting);
+        let probe_due = self.last_probe.is_none_or(|t| t.elapsed() >= interval);
+
+        if probes.is_empty() || !probe_due {
             self.polling = false;
-            cx.notify();
+            if changed {
+                cx.notify();
+            }
             return;
         }
+
+        if changed {
+            cx.notify();
+        }
+        self.last_probe = Some(std::time::Instant::now());
 
         let task = cx.background_executor().spawn(async move {
             probes
@@ -280,20 +330,26 @@ impl ProcessStore {
             let results: HashMap<RuntimeKind, bool> = task.await.into_iter().collect();
             this.update(cx, |this, cx| {
                 this.polling = false;
+                let mut changed = false;
                 for row in &mut this.rows {
                     if let Some(healthy) = results.get(&row.process.kind) {
-                        row.process.state = if *healthy {
+                        let next_state = if *healthy {
                             ProcessState::Running
                         } else if row.spawned.is_some() {
                             // We own it and it is not answering yet: still coming up.
-                            row.process.state = ProcessState::Starting;
-                            continue;
+                            ProcessState::Starting
                         } else {
                             ProcessState::Stopped
                         };
+                        if row.process.state != next_state {
+                            row.process.state = next_state;
+                            changed = true;
+                        }
                     }
                 }
-                cx.notify();
+                if changed {
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -445,7 +501,9 @@ impl ProcessStore {
 mod tests {
     // Explicit imports: this module globs `gpui_kit::*`, so `use super::*` would
     // shadow the builtin `#[test]` attribute.
-    use super::ProcessStore;
+    use std::time::{Duration, Instant};
+
+    use super::{ProcessStore, probe_interval};
     use crate::domain::process::{ManagedProcess, ProcessState, RuntimeKind};
 
     fn row(kind: RuntimeKind, state: ProcessState) -> ManagedProcess {
@@ -497,5 +555,31 @@ mod tests {
         store.configure(Vec::new(), 8181, 1234, false);
         assert!(store.row(RuntimeKind::Ollama).is_none());
         assert!(store.row(RuntimeKind::Proxy).is_some());
+    }
+
+    #[test]
+    fn probe_interval_adapts_to_visibility_and_startup() {
+        assert_eq!(probe_interval(true, true), Duration::from_secs(3));
+        assert_eq!(probe_interval(false, true), Duration::from_secs(3));
+        assert_eq!(probe_interval(true, false), Duration::from_secs(15));
+        assert_eq!(probe_interval(false, false), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn visibility_tracking_resets_last_probe_when_shown() {
+        let mut store = ProcessStore::new(Vec::new(), 8181, 1234);
+        assert!(store.visible);
+
+        store.last_probe = Some(Instant::now());
+        assert!(!store.update_visibility(true));
+        assert!(store.last_probe.is_some());
+
+        assert!(!store.update_visibility(false));
+        assert!(!store.visible);
+        assert!(store.last_probe.is_some());
+
+        assert!(store.update_visibility(true));
+        assert!(store.visible);
+        assert!(store.last_probe.is_none());
     }
 }

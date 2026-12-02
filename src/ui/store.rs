@@ -24,6 +24,25 @@ use crate::services::team;
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const CACHE_TTL: Duration = Duration::from_secs(50);
 
+#[derive(Default)]
+struct DerivedCache {
+    snapshot_ptr: usize,
+    fetched_at: Option<Timestamp>,
+    summaries: Vec<((TimeRange, Option<String>), UsageSummary)>,
+    models: Vec<(TimeRange, Vec<ModelBreakdown>)>,
+}
+
+impl DerivedCache {
+    fn sync_snapshot(&mut self, snapshot_ptr: usize, fetched_at: Timestamp) {
+        if self.snapshot_ptr != snapshot_ptr || self.fetched_at != Some(fetched_at) {
+            self.snapshot_ptr = snapshot_ptr;
+            self.fetched_at = Some(fetched_at);
+            self.summaries.clear();
+            self.models.clear();
+        }
+    }
+}
+
 pub struct DashboardStore {
     api: LocalApi,
     team_client: Option<ConnectClient>,
@@ -42,6 +61,8 @@ pub struct DashboardStore {
     alerts: crate::domain::alerts::AlertState,
     /// Swappable so the alert path is testable.
     notifier: std::sync::Arc<dyn Notifier>,
+    /// Memoized window summaries and model breakdowns for the active snapshot.
+    derived_cache: std::cell::RefCell<DerivedCache>,
 }
 
 impl DashboardStore {
@@ -94,6 +115,7 @@ impl DashboardStore {
             retries: 0,
             alerts: Default::default(),
             notifier: std::sync::Arc::new(SystemNotifier),
+            derived_cache: std::cell::RefCell::new(DerivedCache::default()),
         }
     }
 
@@ -268,13 +290,32 @@ impl DashboardStore {
     /// leaves a 30-day range on another tab.
     pub fn summary_for(&self, range: TimeRange) -> Option<UsageSummary> {
         let snapshot = self.dashboard.snapshot()?;
+        let snapshot_ptr = std::sync::Arc::as_ptr(&snapshot.data) as usize;
+        let model = self.selected_model.as_deref();
+
+        {
+            let mut cache = self.derived_cache.borrow_mut();
+            cache.sync_snapshot(snapshot_ptr, snapshot.fetched_at);
+            if let Some((_, summary)) =
+                cache
+                    .summaries
+                    .iter()
+                    .find(|((cached_range, cached_model), _)| {
+                        *cached_range == range && cached_model.as_deref() == model
+                    })
+            {
+                return Some(summary.clone());
+            }
+        }
+
         let spans = usage::window(&snapshot.data.spans, range, snapshot.fetched_at);
-        Some(usage::summarize_window_for(
-            &spans,
-            self.selected_model.as_deref(),
-            range,
-            snapshot.fetched_at,
-        ))
+        let summary = usage::summarize_window_for(&spans, model, range, snapshot.fetched_at);
+
+        self.derived_cache
+            .borrow_mut()
+            .summaries
+            .push(((range, self.selected_model.clone()), summary.clone()));
+        Some(summary)
     }
 
     /// Per-model rows for an explicit window, unfiltered by the model selector.
@@ -288,8 +329,28 @@ impl DashboardStore {
         if snapshot.data.team_mode && range != TimeRange::Today {
             return snapshot.data.models.clone();
         }
+        let snapshot_ptr = std::sync::Arc::as_ptr(&snapshot.data) as usize;
+
+        {
+            let mut cache = self.derived_cache.borrow_mut();
+            cache.sync_snapshot(snapshot_ptr, snapshot.fetched_at);
+            if let Some((_, models)) = cache
+                .models
+                .iter()
+                .find(|(cached_range, _)| *cached_range == range)
+            {
+                return models.clone();
+            }
+        }
+
         let spans = usage::window(&snapshot.data.spans, range, snapshot.fetched_at);
-        usage::breakdown_by_model(&spans)
+        let models = usage::breakdown_by_model(&spans);
+
+        self.derived_cache
+            .borrow_mut()
+            .models
+            .push((range, models.clone()));
+        models
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -822,5 +883,93 @@ mod tests {
             store.team_client.as_ref().map(|c| c.base_url()),
             Some("http://127.0.0.1:9191")
         );
+    }
+
+    fn solo_snapshot(
+        at: jiff::Timestamp,
+        spans: Vec<(&str, &str, f64)>,
+    ) -> crate::domain::dashboard::TelemetrySnapshot {
+        use crate::domain::usage::{SpanRecord, SpanStatus, TimeRange};
+
+        let spans: Vec<SpanRecord> = spans
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, model, cost))| SpanRecord {
+                span_id: format!("s{i}-{id}"),
+                trace_id: format!("t{i}"),
+                model: model.to_owned(),
+                provider: "anthropic".to_owned(),
+                input_tokens: 100,
+                output_tokens: 50,
+                total_tokens: 150,
+                cost_usd: cost,
+                duration_ms: 120.0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                status: SpanStatus::Ok,
+                timestamp: at,
+                name: "chat".to_owned(),
+                input_content: None,
+                output_content: None,
+            })
+            .collect();
+
+        crate::services::local_api::snapshot_from_spans(spans, TimeRange::Last7d, at, false)
+    }
+
+    #[test]
+    fn derived_cache_hits_and_invalidates_across_model_and_snapshot_changes() {
+        use jiff::{SignedDuration, Timestamp};
+
+        let fetched_at = Timestamp::now();
+        let initial = solo_snapshot(
+            fetched_at,
+            vec![("a", "claude-opus-4", 0.25), ("b", "gemini-2.5-pro", 0.10)],
+        );
+        let mut store = DashboardStore::with_api(
+            crate::services::local_api::LocalApi::with_base_url("http://127.0.0.1:1"),
+            crate::services::config::LoadedConfig::missing("/nonexistent/config.yaml"),
+        );
+        store.dashboard.succeed(initial, fetched_at);
+
+        assert!(store.derived_cache.borrow().summaries.is_empty());
+        assert!(store.derived_cache.borrow().models.is_empty());
+
+        let first = store.filtered_summary().expect("snapshot present");
+        assert_eq!(first.total_calls, 2);
+        assert_eq!(store.derived_cache.borrow().summaries.len(), 1);
+
+        let second = store.filtered_summary().expect("snapshot present");
+        assert_eq!(first, second);
+        assert_eq!(store.derived_cache.borrow().summaries.len(), 1);
+
+        let models_first = store.today_models();
+        assert_eq!(models_first.len(), 2);
+        assert_eq!(store.derived_cache.borrow().models.len(), 1);
+
+        let models_second = store.today_models();
+        assert_eq!(models_first, models_second);
+        assert_eq!(store.derived_cache.borrow().models.len(), 1);
+
+        store.selected_model = Some("gemini-2.5-pro".to_owned());
+        let filtered = store.filtered_summary().expect("snapshot present");
+        assert_eq!(filtered.total_calls, 1);
+        assert!((filtered.total_cost_usd - 0.10).abs() < 1e-9);
+        assert_eq!(store.derived_cache.borrow().summaries.len(), 2);
+
+        store.selected_model = None;
+        let unfiltered = store.filtered_summary().expect("snapshot present");
+        assert_eq!(unfiltered, first);
+        assert_eq!(store.derived_cache.borrow().summaries.len(), 2);
+
+        let later = fetched_at + SignedDuration::from_secs(60);
+        let next = solo_snapshot(later, vec![("c", "claude-opus-4", 0.50)]);
+        store.dashboard.succeed(next, later);
+
+        let updated = store.filtered_summary().expect("snapshot present");
+        assert_eq!(updated.total_calls, 1);
+        assert!((updated.total_cost_usd - 0.50).abs() < 1e-9);
+        assert_eq!(store.derived_cache.borrow().summaries.len(), 1);
+        assert!(store.derived_cache.borrow().models.is_empty());
     }
 }
